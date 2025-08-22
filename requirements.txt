@@ -1,0 +1,13 @@
+# WREKD Flight Controller Flasher Dependencies
+
+# USB communication for DFU protocol
+pyusb>=1.2.1
+
+# Serial communication for MSP protocol  
+pyserial>=3.5
+
+# Intel HEX file parsing
+intelhex>=2.3.0
+
+# Progress bars and terminal output
+tqdm>=4.64.0

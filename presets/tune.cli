@@ -1,0 +1,11 @@
+feature GPS
+set gps_provider = UBLOX
+set gps_baudrate = 115200
+# example tune & rates (edit to yours)
+profile 0
+set p_pitch = 65
+set i_pitch = 60
+set d_pitch = 40
+rateprofile 0
+set rc_rate = 130
+save
