@@ -1,0 +1,109 @@
+# 
+
+# diff all
+
+# version
+# Betaflight / STM32F745 (S745) 4.5.2 Mar 22 2025 / 11:59:43 (024f8e13d) MSP API: 1.46
+# config rev: 3eedb40
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name FOXEERF745V3_AIO
+manufacturer_id FOXE
+mcu_id 001b002c3131510d30353935
+signature 
+
+# name: TT
+
+# feature
+feature TELEMETRY
+feature LED_STRIP
+feature OSD
+
+# master
+set gyro_lpf1_static_hz = 0
+set dyn_notch_count = 1
+set dyn_notch_q = 500
+set dyn_notch_min_hz = 120
+set dyn_notch_max_hz = 700
+set rc_smoothing_auto_factor = 25
+set rc_smoothing_auto_factor_throttle = 25
+set dshot_idle_value = 700
+set dshot_bidir = ON
+set motor_poles = 12
+set rpm_filter_weights = 100,20,100
+set rpm_filter_fade_range_hz = 100
+set craft_name = TT
+set pilot_name = Bernie_FPV
+
+profile 0
+
+# profile 0
+set dterm_lpf1_dyn_expo = 10
+set vbat_sag_compensation = 100
+set iterm_relax_cutoff = 45
+set iterm_limit = 500
+set pidsum_limit_yaw = 1000
+set throttle_boost = 7
+set p_pitch = 42
+set i_pitch = 86
+set d_pitch = 53
+set f_pitch = 137
+set p_roll = 40
+set i_roll = 82
+set d_roll = 49
+set f_roll = 132
+set d_min_roll = 49
+set d_min_pitch = 53
+set feedforward_averaging = 2_POINT
+set feedforward_smooth_factor = 65
+set feedforward_jitter_factor = 3
+set feedforward_boost = 18
+set dyn_idle_min_rpm = 60
+set dyn_idle_p_gain = 35
+set simplified_pids_mode = RP
+set simplified_i_gain = 115
+set simplified_d_gain = 165
+set simplified_pi_gain = 90
+set simplified_dmax_gain = 0
+set simplified_feedforward_gain = 110
+set simplified_pitch_d_gain = 95
+set tpa_rate = 70
+set tpa_breakpoint = 1250
+set ez_landing_limit = 5
+
+profile 1
+
+profile 2
+
+profile 3
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+# rateprofile 0
+set roll_expo = 54
+set pitch_expo = 54
+set yaw_expo = 54
+set roll_srate = 42
+set pitch_srate = 42
+set yaw_srate = 47
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save
+# 

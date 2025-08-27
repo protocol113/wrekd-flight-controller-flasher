@@ -1,0 +1,888 @@
+# dfu script for flashing betaflight firmware from a hex file
+"""
+DFU flashing utilities for Betaflight/STM32 from an Intel HEX file.
+
+High-level flow provided by flash_firmware():
+ - Detect current state (runtime/MSP vs DFU)
+ - If in runtime, ask FC to reboot to DFU (MSP_SET_REBOOT or CLI 'bl')
+ - Wait for DFU to appear
+ - Stream HEX to device via DFU_DNLOAD using pyusb
+ - Trigger manifest and wait for runtime to return
+
+Requires pyusb (usb) installed. Uses helper detection from utils/auto_detect.py
+and HEX parsing from utils/hex_parser.py
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import time
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Optional, Tuple
+import logging
+import sys
+
+try:
+    import usb.core
+    import usb.util
+    PYUSB_AVAILABLE = True
+except Exception:
+    PYUSB_AVAILABLE = False
+
+import serial
+try:
+    from tqdm import tqdm
+    TQDM_AVAILABLE = True
+except Exception:
+    TQDM_AVAILABLE = False
+
+# Local imports (with fallback for direct script execution)
+try:
+    from msp.msp_protocol import MspUtil
+    from msp.mspcodes import MSPCodes
+    from utils.hex_parser import read_hex_file
+    from utils.auto_detect import detect_state, detect_dfu_devices, compare_versions
+except ModuleNotFoundError:
+    CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+    PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, ".."))
+    if PROJECT_ROOT not in sys.path:
+        sys.path.insert(0, PROJECT_ROOT)
+    from msp.msp_protocol import MspUtil
+    from msp.mspcodes import MSPCodes
+    from utils.hex_parser import read_hex_file
+    from utils.auto_detect import detect_state, detect_dfu_devices, compare_versions
+
+
+logger = logging.getLogger(__name__)
+
+
+# ------------------------ DFU low-level ------------------------
+
+class DFURequest(IntEnum):
+    DFU_DETACH = 0
+    DFU_DNLOAD = 1
+    DFU_UPLOAD = 2
+    DFU_GETSTATUS = 3
+    DFU_CLRSTATUS = 4
+    DFU_GETSTATE = 5
+    DFU_ABORT = 6
+
+
+class DFUState(IntEnum):
+    appIDLE = 0
+    appDETACH = 1
+    dfuIDLE = 2
+    dfuDNLOAD_SYNC = 3
+    dfuDNBUSY = 4
+    dfuDNLOAD_IDLE = 5
+    dfuMANIFEST_SYNC = 6
+    dfuMANIFEST = 7
+    dfuMANIFEST_WAIT_RESET = 8
+    dfuUPLOAD_IDLE = 9
+    dfuERROR = 10
+
+
+@dataclass
+class DFUStatusResponse:
+    status: int
+    poll_timeout: int  # ms
+    state: int
+    string_index: int
+
+
+class DfuDevice:
+    """Minimal STM32 DFU helper using pyusb."""
+
+    STM32_DFU_VID = 0x0483
+    STM32_DFU_PID = 0xDF11
+
+    def __init__(self, transfer_size: int = 2048, interface: int = 0, alt_setting: int = 0):
+        self.device: Optional[usb.core.Device] = None
+        self.interface = interface
+        self.alt_setting = alt_setting
+        self.transfer_size = transfer_size
+
+    def find(self) -> bool:
+        if not PYUSB_AVAILABLE:
+            logger.error("pyusb not available. Please install 'pyusb'.")
+            return False
+        try:
+            self.device = usb.core.find(idVendor=self.STM32_DFU_VID, idProduct=self.STM32_DFU_PID)
+            if self.device is None:
+                return False
+
+            # Ensure a configuration is active
+            try:
+                self.device.set_configuration()
+            except Exception:
+                # It's okay if already configured or OS manages it
+                pass
+
+            # Discover DFU interface and preferred alt setting (default to alt 0)
+            self.interface = 0
+            self.alt_setting = 0
+            try:
+                cfg = self.device.get_active_configuration()
+                found = False
+                for intf in cfg:
+                    for setting in intf:
+                        if setting.bInterfaceClass == 0xFE and setting.bInterfaceSubClass == 0x01:
+                            # Prefer alt 0 if available
+                            if setting.bAlternateSetting == 0:
+                                self.interface = setting.bInterfaceNumber
+                                self.alt_setting = setting.bAlternateSetting
+                                found = True
+                                break
+                            # Otherwise remember the first DFU setting we see
+                            if not found:
+                                self.interface = setting.bInterfaceNumber
+                                self.alt_setting = setting.bAlternateSetting
+                    if found:
+                        break
+            except Exception:
+                # Fallback to defaults if enumeration fails
+                pass
+
+            # Detach kernel driver and claim interface if needed (best-effort)
+            try:
+                if hasattr(self.device, 'is_kernel_driver_active') and self.device.is_kernel_driver_active(self.interface):
+                    try:
+                        self.device.detach_kernel_driver(self.interface)
+                    except Exception:
+                        pass
+                usb.util.claim_interface(self.device, self.interface)
+            except Exception:
+                # Not critical for control transfers; continue
+                pass
+
+            # Set alternate setting (best-effort)
+            try:
+                self.device.set_interface_altsetting(interface=self.interface, alternate_setting=self.alt_setting)
+            except Exception:
+                pass
+
+            return True
+        except Exception as e:
+            logger.error(f"Error finding DFU device: {e}")
+            return False
+
+    def _bm_req(self, direction_in: bool) -> int:
+        return usb.util.build_request_type(
+            usb.util.CTRL_IN if direction_in else usb.util.CTRL_OUT,
+            usb.util.CTRL_TYPE_CLASS,
+            usb.util.CTRL_RECIPIENT_INTERFACE,
+        )
+
+    def get_status(self, timeout_ms: int = 5000) -> Optional[DFUStatusResponse]:
+        try:
+            data = self.device.ctrl_transfer(
+                bmRequestType=self._bm_req(True),
+                bRequest=DFURequest.DFU_GETSTATUS,
+                wValue=0,
+                wIndex=self.interface,
+                data_or_wLength=6,
+                timeout=timeout_ms,
+            )
+            if len(data) != 6:
+                return None
+            poll = int(data[1]) | (int(data[2]) << 8) | (int(data[3]) << 16)
+            return DFUStatusResponse(status=int(data[0]), poll_timeout=poll, state=int(data[4]), string_index=int(data[5]))
+        except usb.core.USBError as e:
+            logger.error(f"DFU_GETSTATUS error: {e}")
+            return None
+
+    def clear_status(self) -> bool:
+        try:
+            self.device.ctrl_transfer(
+                bmRequestType=self._bm_req(False),
+                bRequest=DFURequest.DFU_CLRSTATUS,
+                wValue=0,
+                wIndex=self.interface,
+                data_or_wLength=None,
+                timeout=2000,
+            )
+            return True
+        except usb.core.USBError as e:
+            logger.error(f"DFU_CLRSTATUS error: {e}")
+            return False
+
+    def abort(self) -> bool:
+        try:
+            self.device.ctrl_transfer(
+                bmRequestType=self._bm_req(False),
+                bRequest=DFURequest.DFU_ABORT,
+                wValue=0,
+                wIndex=self.interface,
+                data_or_wLength=None,
+                timeout=2000,
+            )
+            return True
+        except usb.core.USBError as e:
+            logger.error(f"DFU_ABORT error: {e}")
+            return False
+
+    def dnload(self, wValue: int, data: bytes, timeout_ms: int = 5000) -> bool:
+        try:
+            sent = self.device.ctrl_transfer(
+                bmRequestType=self._bm_req(False),
+                bRequest=DFURequest.DFU_DNLOAD,
+                wValue=wValue,
+                wIndex=self.interface,
+                data_or_wLength=data,
+                timeout=timeout_ms,
+            )
+            return sent == len(data)
+        except usb.core.USBError as e:
+            logger.error(f"DFU_DNLOAD error (wValue={wValue}): {e}")
+            return False
+
+    def wait_for_state(self, target: DFUState, timeout_s: float = 30.0) -> bool:
+        start = time.time()
+        while time.time() - start < timeout_s:
+            st = self.get_status()
+            if not st:
+                time.sleep(0.05)
+                continue
+            if st.state == target:
+                return True
+            if st.state == DFUState.dfuERROR:
+                logger.warning("DFU entered ERROR; clearing status")
+                self.clear_status()
+            # Sleep based on poll timeout if busy
+            sleep_s = max(0.01, min(1.0, (st.poll_timeout or 0) / 1000.0))
+            time.sleep(sleep_s)
+        logger.warning(f"Timeout waiting for DFU state {target.name}")
+        return False
+
+    def _wait_dnload_to_idle(self, timeout_s: float = 10.0) -> bool:
+        """Strict wait for DNLOAD to complete, tolerating repeated DNBUSY cycles.
+
+        Algorithm:
+        - Poll GETSTATUS repeatedly until we see dfuDNLOAD_IDLE (success), dfuERROR (fail), or timeout.
+        - When dfuDNBUSY is reported, sleep for the device-provided poll_timeout and poll again.
+        - Accept brief transitions through dfuDNLOAD_SYNC.
+        """
+        deadline = time.time() + timeout_s
+        saw_busy = False
+        while time.time() < deadline:
+            st = self.get_status()
+            if not st:
+                time.sleep(0.01)
+                continue
+            if st.state == DFUState.dfuDNLOAD_IDLE:
+                return True
+            if st.state == DFUState.dfuDNBUSY:
+                saw_busy = True
+                sleep_s = max(0.001, (st.poll_timeout or 0) / 1000.0)
+                time.sleep(sleep_s)
+                continue
+            if st.state == DFUState.dfuDNLOAD_SYNC:
+                # Transient; poll again shortly
+                time.sleep(0.005)
+                continue
+            if st.state == DFUState.dfuERROR:
+                logger.warning("DFU entered ERROR during DNLOAD; clearing status")
+                self.clear_status()
+                return False
+            # Other states (e.g., MANIFEST_SYNC) shouldn't occur here; short wait and retry
+            time.sleep(0.01)
+        logger.warning("Timeout waiting for DFU to reach DNLOAD_IDLE")
+        return False
+
+    def reset_to_idle(self) -> bool:
+        # Try to get to dfuIDLE by aborting/clearing
+        self.abort()
+        time.sleep(0.05)
+        self.clear_status()
+        time.sleep(0.05)
+        st = self.get_status()
+        return bool(st and st.state == DFUState.dfuIDLE)
+
+    def set_address_pointer(self, addr: int) -> bool:
+        # ST DfuSe command: 0x21 + LE32 address, wValue=0
+        payload = bytes([0x21]) + struct.pack('<I', addr)
+        if not self.dnload(0, payload):
+            return False
+        # Follow state machine to idle (tolerant of skipping SYNC)
+        return self._wait_dnload_to_idle(5.0)
+
+    def erase_mass(self, timeout_s: float = 60.0) -> bool:
+        """Perform a DfuSe mass erase (ERASE 0x41 with address 0xFFFFFFFF) on the target.
+
+        Safe for STM32 ROM DFU bootloader. Takes several seconds; we poll until DNLOAD_IDLE.
+        """
+        # Preflight clean state
+        self.abort()
+        time.sleep(0.05)
+        self.clear_status()
+        time.sleep(0.05)
+
+        payload = bytes([0x41]) + struct.pack('<I', 0xFFFFFFFF)
+        attempts = 0
+        while attempts < 3:
+            if not self.dnload(0, payload, timeout_ms=15000):
+                attempts += 1
+                logger.warning(f"Mass erase DNLOAD failed (attempt {attempts}/3). Recovering...")
+                self.clear_status()
+                self.abort()
+                self.reset_to_idle()
+                time.sleep(0.1)
+                continue
+            if self._wait_dnload_to_idle(timeout_s):
+                return True
+            attempts += 1
+            logger.warning(f"Mass erase wait failed (attempt {attempts}/3). Recovering...")
+            self.clear_status()
+            self.abort()
+            self.reset_to_idle()
+            time.sleep(0.1)
+        logger.error("Mass erase failed after retries.")
+        return False
+
+    def erase_pages(self, page_addresses, timeout_s: float = 30.0) -> bool:
+        """Erase a list of page start addresses using DfuSe ERASE (0x41).
+
+        Each page address should be the start address of the flash page.
+        """
+        # Preflight: ensure device is in a clean state
+        self.abort()
+        time.sleep(0.05)
+        self.clear_status()
+        time.sleep(0.05)
+
+        seen = set()
+        for addr in sorted(page_addresses):
+            if addr in seen:
+                continue
+            seen.add(addr)
+            payload = bytes([0x41]) + struct.pack('<I', addr)
+
+            attempts = 0
+            while attempts < 4:
+                if not self.dnload(0, payload, timeout_ms=12000):
+                    attempts += 1
+                    logger.warning(f"Page erase DNLOAD failed at 0x{addr:08X} (attempt {attempts}/4). Recovering...")
+                    self.clear_status()
+                    self.abort()
+                    self.reset_to_idle()
+                    time.sleep(0.1)
+                    continue
+                if self._wait_dnload_to_idle(timeout_s):
+                    break
+                attempts += 1
+                logger.warning(f"Wait for page erase completion failed at 0x{addr:08X} (attempt {attempts}/4). Recovering...")
+                self.clear_status()
+                self.abort()
+                self.reset_to_idle()
+                time.sleep(0.1)
+
+            if attempts >= 4:
+                logger.error(f"Failed to erase page at 0x{addr:08X} after retries.")
+                return False
+
+        return True
+
+    def get_functional_descriptor(self) -> Optional[dict]:
+        """Read DFU functional descriptor to determine transfer size, etc."""
+        try:
+            data = self.device.ctrl_transfer(
+                bmRequestType=usb.util.build_request_type(
+                    usb.util.CTRL_IN, usb.util.CTRL_TYPE_STANDARD, usb.util.CTRL_RECIPIENT_INTERFACE
+                ),
+                bRequest=0x06,  # GET_DESCRIPTOR
+                wValue=0x2100,   # DFU Functional Descriptor
+                wIndex=self.interface,
+                data_or_wLength=9,
+                timeout=2000,
+            )
+            if not data or len(data) < 7:
+                return None
+            # Parse layout: [bLength, bDescriptorType, bmAttributes, wDetachTimeOut(le16), wTransferSize(le16), bcdDFUVersion]
+            wDetach = int(data[3]) | (int(data[4]) << 8)
+            wTransferSize = int(data[5]) | (int(data[6]) << 8)
+            desc = {
+                'bmAttributes': int(data[2]),
+                'wDetachTimeOut': wDetach,
+                'wTransferSize': wTransferSize,
+                'bcdDFUVersion': int(data[7]) if len(data) > 7 else 0,
+            }
+            return desc
+        except Exception as e:
+            logger.debug(f"Failed to read DFU functional descriptor: {e}")
+            return None
+
+    def _get_interface_string(self) -> Optional[str]:
+        """Fetch the iInterface string for the selected DFU interface/alt."""
+        try:
+            cfg = self.device.get_active_configuration()
+            intf = usb.util.find_descriptor(
+                cfg, bInterfaceNumber=self.interface, bAlternateSetting=self.alt_setting
+            )
+            if not intf or not getattr(intf, 'iInterface', None):
+                return None
+            return usb.util.get_string(self.device, intf.iInterface)
+        except Exception as e:
+            logger.debug(f"Failed to read DFU interface string: {e}")
+            return None
+
+    @staticmethod
+    def _parse_memory_descriptor(desc_str: str) -> Optional[dict]:
+        """Parse ST DFU memory descriptor string into a layout dict.
+
+        Example: "@Internal Flash  /0x08000000/04*032Kg,01*128Kg,03*256Kg"
+        Returns { start_address, total_size, sectors: [ {start_address, num_pages, page_size, total_size}, ... ] }
+        """
+        try:
+            # Cleanup to printable ASCII and split
+            tmp0 = ''.join(ch for ch in desc_str if 32 <= ord(ch) <= 126)
+            parts = tmp0.split('/')
+            if len(parts) < 3 or not parts[0].startswith('@'):
+                return None
+            start_address = int(parts[1], 16)
+            sectors = []
+            total_size = 0
+            for seg in parts[2].split(','):
+                if '*' not in seg:
+                    continue
+                num_pages_s, size_s = seg.split('*', 1)
+                num_pages = int(num_pages_s, 10)
+                # Parse unit (K/M) if present, handle trailing g/G/a labels
+                size_num_str = ''.join(ch for ch in size_s if ch.isdigit())
+                unit = None
+                if size_s.strip().upper().endswith('M') or 'M' in size_s:
+                    unit = 'M'
+                elif size_s.strip().upper().endswith('K') or 'K' in size_s:
+                    unit = 'K'
+                page_size = int(size_num_str)
+                if unit == 'M':
+                    page_size *= 1024 * 1024
+                elif unit == 'K':
+                    page_size *= 1024
+                seg_total = num_pages * page_size
+                sectors.append({
+                    'num_pages': num_pages,
+                    'start_address': start_address + total_size,
+                    'page_size': page_size,
+                    'total_size': seg_total,
+                })
+                total_size += seg_total
+            if not sectors:
+                return None
+            return {
+                'start_address': start_address,
+                'total_size': total_size,
+                'sectors': sectors,
+            }
+        except Exception:
+            return None
+
+    def send_data(self, start_block_num: int, addr: int, data: bytes) -> Tuple[bool, int, int]:
+        """Send one contiguous block at addr, returns (ok, bytes_sent, last_block_num)."""
+        # Ensure address pointer is set correctly before sending data.
+        if not self.set_address_pointer(addr):
+            logger.error(f"Failed to set address pointer to 0x{addr:08X}")
+            return False, 0, start_block_num
+
+        total_sent = 0
+        block_num = start_block_num
+        offset = 0
+        while offset < len(data):
+            chunk = data[offset: offset + self.transfer_size]
+
+            if not self.dnload(block_num, chunk):
+                logger.error(f"DFU_DNLOAD transfer failed for block {block_num}.")
+                return False, total_sent, block_num
+
+            # Use strict wait; fail-fast on unexpected state
+            if not self._wait_dnload_to_idle(10.0):
+                logger.error(f"DFU state machine wait failed after block {block_num}.")
+                self.abort()
+                return False, total_sent, block_num
+
+            total_sent += len(chunk)
+            offset += len(chunk)
+            block_num += 1
+
+        return True, total_sent, block_num
+
+    def manifest(self, wValue: int) -> bool:
+        """Trigger manifestation and reset using a zero-length DNLOAD, then
+        poll for detach. If device doesn't self-detach, issue a host-side reset.
+        """
+        try:
+            if not self.dnload(wValue, b''):
+                logger.error("Final DNLOAD for manifest trigger failed.")
+                return False
+        except usb.core.USBError as e:
+            # Some devices detach immediately causing a USBError (No such device)
+            logger.debug(f"Device detached on manifest command (expected): {e}")
+            return True
+
+        # Poll briefly to see if device detaches
+        start_time = time.time()
+        while time.time() - start_time < 1.5:
+            st = self.get_status(timeout_ms=100)
+            if st is None:
+                # Treat loss of status as device detach/re-enumeration
+                logger.info("Device detached after manifest polling.")
+                return True
+            time.sleep(0.1)
+
+        # Fallback: host-side reset
+        logger.info("Device did not self-detach; issuing host-side USB reset.")
+        try:
+            self.device.reset()
+        except Exception as e:
+            logger.debug(f"Host reset sent (device will re-enumerate). Note: {e}")
+        return True
+
+
+# ------------------------ High-level orchestration ------------------------
+
+def detect_fc_state(preferred_port: Optional[str] = None, baudrate: int = 115200, timeout: float = 1.0):
+    """Proxy to utils.auto_detect.detect_state()"""
+    return detect_state(preferred_port=preferred_port, baudrate=baudrate, timeout=timeout)
+
+
+def _reboot_to_dfu_via_msp(port: str, baudrate: int = 115200) -> bool:
+    """Attempt MSP reboot to DFU in a non-blocking way, mirroring Configurator.
+
+    Behavior:
+    - Prefer to query MSP_BOARD_INFO to choose reboot mode:
+      - If HAS_FLASH_BOOTLOADER (0x04) is set: reboot_mode=4 (flash bootloader)
+      - Else: reboot_mode=1 (ROM bootloader)
+    - If MSP_BOARD_INFO is unavailable, still send MSP_SET_REBOOT with reboot_mode=1.
+    - Do not wait for a reply; close the serial port immediately after sending.
+    - Return True if the reboot request was sent; False only on serial open/write errors.
+    """
+    try:
+        msp = MspUtil(port, baudrate)
+    except serial.SerialException as e:
+        logger.error(f"Serial open failed for MSP reboot: {e}")
+        return False
+    try:
+        # Query board info to determine bootloader capabilities
+        resp = msp.send_and_wait(MSPCodes.MSP_BOARD_INFO, timeout=1.0)
+        reboot_mode = 1  # default to ROM bootloader
+        if resp and len(resp) >= 8:
+            # target_capabilities is at byte 7; HAS_FLASH_BOOTLOADER flag = 0x04
+            target_caps = resp[7]
+            has_flash_bootloader = bool(target_caps & 0x04)
+            reboot_mode = 4 if has_flash_bootloader else reboot_mode
+            logger.info(
+                f"MSP_BOARD_INFO ok: bootloader={'FLASH' if has_flash_bootloader else 'ROM'}; reboot_mode={reboot_mode}"
+            )
+        else:
+            logger.warning("MSP_BOARD_INFO unavailable; sending MSP_SET_REBOOT with default mode=1 (ROM bootloader).")
+
+        # Send MSP_SET_REBOOT non-blocking and disconnect immediately
+        try:
+            msp.send_message(MSPCodes.MSP_SET_REBOOT, data=[reboot_mode])
+        except Exception as e:
+            logger.error(f"Failed to send MSP_SET_REBOOT: {e}")
+            return False
+        time.sleep(0.1)
+        return True
+    except Exception as e:
+        logger.error(f"MSP reboot send failed: {e}")
+        return False
+    finally:
+        try:
+            msp.serial.close()
+        except Exception:
+            pass
+
+
+def _reboot_to_dfu_via_cli_bl(port: str, baudrate: int = 115200) -> bool:
+    """Send CLI 'bl' to enter bootloader on Betaflight."""
+    try:
+        with serial.Serial(port, baudrate=baudrate, timeout=0.5) as ser:
+            # Send a newline to ensure CLI prompt, then 'bl' and newline
+            ser.write(b"\n")
+            time.sleep(0.05)
+            ser.write(b"bl\n")
+            ser.flush()
+            return True
+    except Exception as e:
+        logger.error(f"CLI 'bl' reboot failed: {e}")
+        return False
+
+
+def enter_dfu_mode(port: str, baudrate: int = 115200, timeout: float = 1.0) -> bool:
+    """Ask the FC on 'port' to reboot into DFU. Try MSP, then CLI 'bl'."""
+    logger.info(f"Requesting DFU reboot on {port}...")
+    ok = _reboot_to_dfu_via_msp(port, baudrate)
+    # Give it a moment to act
+    time.sleep(0.2)
+    if not ok:
+        ok = _reboot_to_dfu_via_cli_bl(port, baudrate)
+    return ok
+
+
+def wait_for_dfu(timeout: float = 20.0, poll_interval: float = 0.5) -> bool:
+    """Wait until a DFU device (STM32) is detected via USB scan."""
+    logger.info("Waiting for DFU device...")
+    start = time.time()
+    while time.time() - start < timeout:
+        dfus = detect_dfu_devices()
+        if any(d.vendor_id == 0x0483 and d.product_id == 0xDF11 for d in dfus):
+            logger.info("DFU device detected.")
+            return True
+        time.sleep(poll_interval)
+    logger.error("Timed out waiting for DFU device.")
+    return False
+
+
+def flash_hex_stream(hex_path: str, transfer_size: int = 2048, base_address: int = 0x08000000, erase_chip: bool = True) -> bool:
+    """Stream an Intel HEX file into STM32 DFU using DfuSe protocol."""
+    if not os.path.isfile(hex_path):
+        logger.error(f"HEX file not found: {hex_path}")
+        return False
+
+    if not PYUSB_AVAILABLE:
+        logger.error("pyusb not available. Please install 'pyusb'.")
+        return False
+
+    # Parse HEX into contiguous absolute blocks
+    with open(hex_path, 'r') as f:
+        hex_text = f.read()
+    parsed = read_hex_file(hex_text)
+    if not parsed:
+        logger.error("Failed to parse HEX file.")
+        return False
+
+    blocks = parsed.get('data', [])
+    total_bytes = parsed.get('bytes_total', 0)
+    logger.info(f"Flashing {total_bytes} bytes from HEX...")
+
+    dfu = DfuDevice(transfer_size=transfer_size)
+    if not dfu.find():
+        logger.error("No DFU device found (0483:DF11).")
+        return False
+
+    # Ensure idle
+    if not dfu.reset_to_idle():
+        logger.warning("Could not confirm dfuIDLE, proceeding anyway...")
+
+    # Try to read DFU functional descriptor to set transfer size like Configurator
+    fdesc = dfu.get_functional_descriptor()
+    if fdesc and fdesc.get('wTransferSize'):
+        dfu.transfer_size = int(fdesc['wTransferSize']) or dfu.transfer_size
+        logger.info(f"Using transfer size from DFU functional descriptor: {dfu.transfer_size}")
+
+    # Try to parse memory layout from DFU interface string
+    layout = None
+    iface_str = dfu._get_interface_string()
+    if iface_str:
+        layout = DfuDevice._parse_memory_descriptor(iface_str)
+        if layout:
+            logger.info(
+                f"DFU memory: start=0x{layout['start_address']:08X}, size={layout['total_size']//1024}KB, segments={len(layout['sectors'])}"
+            )
+
+    # Erase handling (default: full chip erase like Configurator)
+    def compute_pages_for_blocks():
+        pages = []
+        if not layout:
+            return pages
+        for b in blocks:
+            addr = int(b['address'])
+            length = len(bytes(int(x) for x in b['data']))
+            end_addr = addr + length - 1
+            for seg in layout['sectors']:
+                seg_start = seg['start_address']
+                seg_end = seg_start + seg['total_size'] - 1
+                if end_addr < seg_start or addr > seg_end:
+                    continue
+                first_page = max(0, (addr - seg_start) // seg['page_size'])
+                last_page = min(seg['num_pages'] - 1, (end_addr - seg_start) // seg['page_size'])
+                for p in range(first_page, last_page + 1):
+                    pages.append(seg_start + p * seg['page_size'])
+        return pages
+
+    if erase_chip:
+        logger.info("Erasing flash (full chip erase)...")
+        if not dfu.erase_mass():
+            logger.warning("Mass erase failed; attempting targeted page erase fallback...")
+            page_addrs = compute_pages_for_blocks()
+            if page_addrs:
+                if not dfu.erase_pages(page_addrs):
+                    logger.error("Targeted page erase failed.")
+                    return False
+                logger.info(f"Erased {len(set(page_addrs))} pages covering firmware regions.")
+            else:
+                logger.error("No layout available for page erase; aborting.")
+                return False
+    else:
+        logger.info("Full erase disabled; erasing only pages covering firmware regions...")
+        page_addrs = compute_pages_for_blocks()
+        if page_addrs:
+            if not dfu.erase_pages(page_addrs):
+                logger.error("Targeted page erase failed.")
+                return False
+            logger.info(f"Erased {len(set(page_addrs))} pages covering firmware regions.")
+        else:
+            logger.error("No layout available for page erase; aborting.")
+            return False
+
+    # Send blocks
+    bytes_sent = 0
+    block_num = 2  # ST convention: start from 2 for data
+    pbar = None
+    if TQDM_AVAILABLE:
+        pbar = tqdm(total=total_bytes, unit='B', unit_scale=True, desc='Flashing')
+    for b in blocks:
+        addr = int(b['address'])
+        data_bytes = bytes(int(x) for x in b['data'])
+        ok, sent, block_num = dfu.send_data(block_num, addr, data_bytes)
+        bytes_sent += sent
+        if pbar:
+            pbar.update(sent)
+        else:
+            logger.info(f"Sent {bytes_sent}/{total_bytes} bytes...")
+        if not ok:
+            logger.error("Error sending data; attempting to clear and abort.")
+            dfu.clear_status()
+            dfu.abort()
+            if pbar:
+                pbar.close()
+            return False
+    if pbar:
+        pbar.close()
+
+    # Manifest
+    logger.info("Triggering manifest...")
+    dfu.manifest(block_num)
+    logger.info("Manifest requested. Device may reset.")
+    return True
+
+
+def wait_for_runtime(preferred_port: Optional[str] = None, timeout: float = 30.0, poll_interval: float = 0.5) -> Tuple[bool, Optional[str]]:
+    """Wait for the FC to come back in runtime/MSP mode. Returns (ok, port)."""
+    logger.info("Waiting for runtime (MSP) to return...")
+    start = time.time()
+    while time.time() - start < timeout:
+        res = detect_state(preferred_port=preferred_port)
+        if res.state == 'runtime' and res.port:
+            logger.info(f"Runtime detected on {res.port}")
+            return True, res.port
+        time.sleep(poll_interval)
+    logger.error("Timed out waiting for runtime.")
+    return False, None
+
+
+def flash_firmware(hex_path: str,
+                   preferred_port: Optional[str] = None,
+                   min_version: Optional[str] = None,
+                   force: bool = False,
+                   baudrate: int = 115200,
+                   erase_chip: bool = True,
+                   assume_dfu: bool = False) -> bool:
+    """End-to-end firmware flash from HEX file.
+
+    - If in runtime and version >= min_version and not force, skip.
+    - If in runtime, reboot to DFU.
+    - Wait for DFU; flash; wait for runtime.
+    """
+    if assume_dfu:
+        logger.info("Assuming device is already in DFU mode; skipping runtime detection.")
+        # Best-effort DFU check (do not fail here; let flashing logic attempt)
+        try:
+            dfus = detect_dfu_devices()
+            if not dfus:
+                logger.warning("No DFU devices currently detected; proceeding to attempt flash anyway.")
+        except Exception:
+            pass
+
+        # Flash immediately
+        if not flash_hex_stream(hex_path, erase_chip=erase_chip):
+            logger.error("Flashing failed.")
+            return False
+
+        # Wait for runtime to return
+        time.sleep(1.0)
+        ok, _ = wait_for_runtime(preferred_port=preferred_port)
+        if not ok:
+            logger.warning("Runtime did not reappear in time; firmware may still be flashed.")
+            return False
+        logger.info("Flash complete.")
+        return True
+    state = detect_state(preferred_port=preferred_port, baudrate=baudrate)
+    if state.state == 'runtime':
+        ri = state.runtime
+        if ri and min_version and not force:
+            cur = ri.fc_version or "0.0.0"
+            try:
+                if compare_versions(cur, min_version):
+                    logger.info(f"Current firmware {cur} >= required {min_version}; skipping flash (use force=True to override).")
+                    return True
+            except Exception:
+                pass
+
+        # Ask for DFU reboot
+        if not state.port:
+            logger.error("No runtime port found to request DFU reboot.")
+            return False
+        if not enter_dfu_mode(state.port, baudrate=baudrate):
+            logger.error("Failed to request DFU reboot.")
+            return False
+        # Wait for DFU device
+        if not wait_for_dfu():
+            return False
+
+    elif state.state == 'dfu':
+        logger.info("DFU already present.")
+    else:
+        logger.error("Controller not detected in runtime or DFU.")
+        return False
+
+    # Flash
+    if not flash_hex_stream(hex_path, erase_chip=erase_chip):
+        logger.error("Flashing failed.")
+        return False
+
+    # Wait for runtime to return
+    time.sleep(1.0)  # brief settle before scanning for runtime
+    ok, _ = wait_for_runtime(preferred_port=preferred_port)
+    if not ok:
+        logger.warning("Runtime did not reappear in time; firmware may still be flashed.")
+        return False
+    logger.info("Flash complete.")
+    return True
+
+
+if __name__ == "__main__":
+    # Basic CLI for quick testing
+    import argparse
+    parser = argparse.ArgumentParser(description="Flash Betaflight firmware from HEX via DFU")
+    parser.add_argument("hex", help="Path to Intel HEX file")
+    parser.add_argument("--port", help="Preferred serial port for runtime detection")
+    parser.add_argument("--min-version", help="Skip flashing if current version >= this")
+    parser.add_argument("--force", action="store_true", help="Force flashing even if version seems up-to-date")
+    parser.add_argument("--baud", type=int, default=115200, help="Runtime baudrate")
+    parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
+    parser.add_argument("--quiet", action="store_true", help="Only warnings and errors")
+    parser.add_argument("--no-full-erase", action="store_true", help="Disable full chip erase; do per-page erase only")
+    parser.add_argument("--assume-dfu", action="store_true", help="Skip runtime detection and flash immediately to the current DFU device")
+    args = parser.parse_args()
+
+    # Configure logging
+    level = logging.INFO
+    if args.verbose:
+        level = logging.DEBUG
+    elif args.quiet:
+        level = logging.WARNING
+    logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
+
+    ok = flash_firmware(
+        args.hex,
+        preferred_port=args.port,
+        min_version=args.min_version,
+        force=args.force,
+        baudrate=args.baud,
+        erase_chip=not args.no_full_erase,
+        assume_dfu=args.assume_dfu,
+    )
+    raise SystemExit(0 if ok else 1)

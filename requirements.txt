@@ -11,3 +11,6 @@ intelhex>=2.3.0
 
 # Progress bars and terminal output
 tqdm>=4.64.0
+
+# Fancy CLI output (optional; falls back gracefully)
+rich>=13.0.0

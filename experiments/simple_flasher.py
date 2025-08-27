@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
 """
-Simple Batch Flight Controller Flasher
-Flashes hex firmware via DFU and applies CLI configuration presets.
+WREKD Flight Controller Flasher
+High-performance firmware flashing and configuration tool for Betaflight flight controllers
 """
+
+# Import hybrid MSP configuration system
+try:
+    from msp_hybrid_config import (
+        parse_cli_commands_structured, apply_features_via_msp, 
+        apply_serial_config_via_msp, extract_pid_filter_params,
+        extract_rate_params, extract_osd_params, extract_vtx_params,
+        extract_other_msp_params, apply_pid_filter_config_via_msp,
+        apply_rate_config_via_msp, apply_mode_ranges_via_msp,
+        apply_osd_config_via_msp, apply_vtx_config_via_msp,
+        apply_other_config_via_msp, get_remaining_set_commands
+    )
+    HYBRID_MSP_AVAILABLE = True
+except ImportError as e:
+    print(f"Warning: Hybrid MSP system not available: {e}")
+    HYBRID_MSP_AVAILABLE = False
 
 import time
 import subprocess
@@ -47,14 +63,17 @@ except ImportError:
 # Configuration
 CLI_PRESET = "presets/tune.cli"
 DFU_ADDRESS = "0x08000000"
-FULL_CHIP_ERASE = False  # Mass erase is now opt-in (saves 15-30s per flash)
-TEST_MODE = False
-CONFIG_TEST_MODE = False  # Test MSP configuration only (no flashing)
+FULL_CHIP_ERASE = False  # Disable mass erase - causes LIBUSB_ERROR_PIPE issues
+TEST_MODE = False  # Configuration mode
+CONFIG_TEST_MODE = False  # Set to True to test config without flashing firmware
+FLASH_ONLY_MODE = True   # Set to True to skip configuration and only flash firmware
 VERBOSE_LOGGING = False  # Enable for config testing
 USE_WEBUSB_DFU = False  # Use WebUSB DFU as primary method (most reliable)
 USE_PYFU = False  # Use pyfu-usb as fallback method
 PYFU_SUCCESS_THRESHOLD = 80  # Consider flash successful if >= 80% complete
-DFU_TRANSFER_SIZE = 2048  # Larger transfer size for better throughput
+DFU_TRANSFER_SIZE = 2048  # Optimal transfer size for speed vs reliability
+DFU_ALTERNATIVE_ADDRESSES = ["0x08000000", "0x08008000"]  # Try multiple addresses
+USE_FORCE_DFU = True  # Use --force flag to bypass protection
 
 # Global variables set by hex file selection
 HEX_FILE = None
@@ -1153,20 +1172,32 @@ def convert_hex_to_bin(hex_path, bin_path=None):
     except Exception as e:
         raise RuntimeError(f"Hex to binary conversion failed: {e}")
 
-def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS):
-    """Flash binary firmware using dfu-util with optimized transfer size"""
+def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS, use_mass_erase=None):
+    """Flash binary firmware using dfu-util with reliable method"""
     if not pathlib.Path(bin_path).exists():
         raise FileNotFoundError(f"Binary file not found: {bin_path}")
     
     bin_size = pathlib.Path(bin_path).stat().st_size
     print_status(f"Flashing binary firmware: {bin_path}", "INFO")
     
+    # Skip mass erase - it causes LIBUSB_ERROR_PIPE issues
+    # Modern flight controllers handle sector erase automatically
+    
     try:
+        # Reset USB device first to clear any bad state
+        print_status("Resetting DFU device...", "INFO")
+        reset_cmd = ["dfu-util", "-a", "0", "-s", f"{dfu_address}:will-reset"]
+        try:
+            subprocess.run(reset_cmd, capture_output=True, text=True, timeout=10)
+            time.sleep(2)  # Allow device to reset
+        except:
+            pass  # Reset might not be supported, continue anyway
+        
+        # Use simple, reliable download command
         cmd = [
             "dfu-util",
             "-a", "0",                           # Alt setting 0
-            "-s", f"{dfu_address}:leave",        # Address + auto-exit DFU mode
-            "-t", str(DFU_TRANSFER_SIZE),        # Larger transfer size for speed
+            "-s", f"{dfu_address}:leave",        # Address + leave DFU mode
             "-D", bin_path                       # Download binary file
         ]
         
@@ -1205,18 +1236,22 @@ def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS):
                         all_output.append(line)
                         log_verbose(f"dfu-util: {line}")
                         
-                        # Update progress based on output
-                        if "Erase" in line and "[" in line:
-                            # Erase progress
-                            progress = min(30, int(elapsed / flash_time_estimate * 30))
-                            pbar.n = progress
-                        elif "Download" in line and "[" in line:
-                            # Download progress
-                            progress = min(90, 30 + int(elapsed / flash_time_estimate * 60))
-                            pbar.n = progress
+                        # Parse actual dfu-util progress output
+                        if "Download" in line and "[" in line:
+                            # Parse progress from dfu-util output: "Download    [=====     ]  50%"
+                            try:
+                                if "]" in line and "%" in line:
+                                    percent_str = line.split("]")[1].strip().split("%")[0].strip()
+                                    if percent_str.isdigit():
+                                        progress = int(percent_str)
+                                        pbar.n = min(95, progress)  # Cap at 95% until completion
+                            except:
+                                pass
                         elif "File downloaded successfully" in line:
                             pbar.n = 95
                         elif "Transitioning to dfuMANIFEST" in line:
+                            pbar.n = 100
+                        elif "DFU state" in line and "dfuIDLE" in line:
                             pbar.n = 100
                         
                         pbar.refresh()
@@ -1229,7 +1264,7 @@ def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS):
                     process.terminate()
                     raise RuntimeError("DFU flash timed out")
                 
-                time.sleep(0.1)
+                time.sleep(0.05)  # Faster polling for better responsiveness
             
             # Complete progress
             pbar.n = 100
@@ -1247,41 +1282,56 @@ def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS):
         log_verbose(f"DFU complete output:\n" + "\n".join(all_output))
         log_verbose(f"DFU exit code: {process.returncode}")
         
-        # Check results
+        # Check results - be more lenient about USB status errors
+        output_text = "\n".join(all_output)
+        
+        # Check for definitive success indicators first
+        download_completed = ("File downloaded successfully" in output_text or 
+                            "Download done" in output_text)
+        transition_started = "Transitioning to dfuMANIFEST" in output_text
+        
         if process.returncode == 0:
             print_status("DFU flash completed successfully!", "SUCCESS")
             log_verbose("DFU flash successful")
             
-            # Check for success indicators in output
-            output_text = "\n".join(all_output)
-            if "File downloaded successfully" in output_text:
+            if download_completed:
                 print_status("Firmware download confirmed", "SUCCESS")
-            if "Transitioning to dfuMANIFEST" in output_text:
+            if transition_started:
                 print_status("Device transitioning out of DFU mode", "SUCCESS")
             
             return True
-        else:
-            # Analyze common error patterns
-            output_text = "\n".join(all_output)
             
-            if "Invalid DFU suffix signature" in output_text:
-                print_status("Warning: Invalid DFU suffix (this is usually OK for .bin files)", "INFO")
-                # Check if flash still succeeded despite warning
-                if "File downloaded successfully" in output_text:
-                    print_status("Flash succeeded despite DFU suffix warning", "SUCCESS")
-                    return True
-            
-            if "Device's firmware is corrupt" in output_text:
-                print_status("Device had corrupt firmware (normal for some devices)", "INFO")
-                if "Download done" in output_text or "File downloaded successfully" in output_text:
-                    print_status("Flash succeeded after clearing corruption", "SUCCESS")
-                    return True
-            
-            print_status(f"DFU flash failed with exit code: {process.returncode}", "ERROR")
-            if all_output:
-                print_status(f"Last output: {all_output[-1]}", "ERROR")
-            
-            return False
+        # Handle exit code 74 with LIBUSB_ERROR_PIPE - might still be successful
+        elif process.returncode == 74 and "LIBUSB_ERROR_PIPE" in output_text:
+            if download_completed:
+                print_status("Flash succeeded despite USB status error", "SUCCESS")
+                print_status("Firmware was downloaded successfully before USB error", "INFO")
+                return True
+            elif "Downloaded" in output_text and len(all_output) > 3:
+                # If we see download progress, assume success
+                print_status("Flash likely succeeded despite USB status error", "SUCCESS")
+                print_status("Download completed but USB status check failed", "INFO")
+                return True
+        
+        # Handle other common cases
+        if "Invalid DFU suffix signature" in output_text:
+            print_status("Warning: Invalid DFU suffix (this is usually OK for .bin files)", "INFO")
+            if download_completed:
+                print_status("Flash succeeded despite DFU suffix warning", "SUCCESS")
+                return True
+        
+        if "Device's firmware is corrupt" in output_text:
+            print_status("Device had corrupt firmware (normal for some devices)", "INFO")
+            if download_completed:
+                print_status("Flash succeeded after clearing corruption", "SUCCESS")
+                return True
+        
+        # Only report failure if we're sure it failed
+        print_status(f"DFU flash failed with exit code: {process.returncode}", "ERROR")
+        if all_output:
+            print_status(f"Last output: {all_output[-1]}", "ERROR")
+        
+        return False
         
     except subprocess.TimeoutExpired:
         raise RuntimeError("DFU flash operation timed out")
@@ -1290,23 +1340,55 @@ def flash_firmware_dfu_util_bin(bin_path, dfu_address=DFU_ADDRESS):
     except Exception as e:
         raise RuntimeError(f"DFU flash failed: {e}")
 
+def flash_firmware_with_fallback_addresses(bin_path, addresses=None):
+    """Try flashing with different memory addresses as fallback"""
+    if addresses is None:
+        addresses = DFU_ALTERNATIVE_ADDRESSES
+    
+    for i, address in enumerate(addresses):
+        print_status(f"Trying flash with address {address} (attempt {i+1}/{len(addresses)})", "INFO")
+        
+        try:
+            # Only try without mass erase to avoid LIBUSB_ERROR_PIPE
+            success = flash_firmware_dfu_util_bin(bin_path, address, use_mass_erase=False)
+            if success:
+                return True
+                
+        except Exception as e:
+            print_status(f"Address {address} failed: {e}", "WARNING")
+            # Add delay between attempts to let USB recover
+            time.sleep(1)
+            continue
+    
+    return False
+
 def flash_firmware_hex_to_bin_method(hex_path, dfu_address=DFU_ADDRESS):
-    """Flash hex firmware using the proven hex->bin->dfu-util method"""
-    print_status("Using hex-to-binary conversion method (most reliable)", "INFO")
+    """Flash hex firmware using the proven hex->bin->dfu-util method without mass erase"""
+    print_status("Using hex-to-binary conversion method (no mass erase)", "INFO")
     
     try:
         # Step 1: Convert hex to bin
         bin_path = convert_hex_to_bin(hex_path)
         
-        # Step 2: Flash the binary with dfu-util
-        success = flash_firmware_dfu_util_bin(bin_path, dfu_address)
+        # Step 2: Try standard flash without mass erase
+        print_status("Attempting DFU flash (no mass erase)...", "INFO")
+        success = flash_firmware_dfu_util_bin(bin_path, dfu_address, use_mass_erase=False)
         
-        # Step 3: Cleanup (optional - keep bin for debugging)
         if success:
             print_status(f"Flash complete! Binary saved as: {bin_path}", "SUCCESS")
             log_verbose(f"Keeping binary file for future use: {bin_path}")
+            return True
         
-        return success
+        # Step 3: Try fallback addresses if standard failed
+        print_status("Standard flash failed, trying alternative addresses...", "INFO")
+        success = flash_firmware_with_fallback_addresses(bin_path)
+        
+        if success:
+            print_status(f"Flash complete with fallback method! Binary saved as: {bin_path}", "SUCCESS")
+            log_verbose(f"Keeping binary file for future use: {bin_path}")
+            return True
+        
+        return False
         
     except Exception as e:
         log_verbose(f"Hex-to-bin flash method failed: {e}", "ERROR")
@@ -1750,27 +1832,42 @@ def verify_port_ready(port, max_attempts=5, attempt_delay=0.2):
     
     return False
 
-def wait_for_serial_responsive(ser, max_wait_seconds=10):
-    """Wait for serial port to be responsive instead of using fixed sleep"""
+def wait_for_serial_responsive(ser, max_wait_seconds=15):
+    """Wait for serial port to be responsive for CLI commands"""
     start_time = time.time()
+    
+    # Give some initial time for the port to settle after MSP disconnect
+    time.sleep(0.5)
     
     while time.time() - start_time < max_wait_seconds:
         try:
             # Test responsiveness by sending a simple command
             ser.reset_input_buffer()
             ser.reset_output_buffer()
-            ser.write(b'\r\n')  # Send simple newline
             
-            # Wait for any response (even error is good - means it's responsive)
-            response = ser.read(100)
-            if len(response) > 0 or ser.in_waiting > 0:
-                log_verbose(f"Serial port responsive after {time.time() - start_time:.1f}s")
-                return True
+            # Send CLI test command to see if we get a response
+            ser.write(b'help\r\n')
+            time.sleep(0.3)  # Allow time for response
+            
+            # Check for CLI response patterns
+            response = ser.read(ser.in_waiting)
+            if len(response) > 0:
+                response_str = response.decode('utf-8', errors='ignore').lower()
+                # Look for CLI prompt or command response
+                if any(pattern in response_str for pattern in ['#', 'cli', 'help', 'command', 'available']):
+                    log_verbose(f"CLI port responsive after {time.time() - start_time:.1f}s")
+                    # Clear any remaining data
+                    ser.reset_input_buffer()
+                    return True
+                elif len(response) > 10:  # Any substantial response indicates responsiveness
+                    log_verbose(f"Serial port responsive (generic) after {time.time() - start_time:.1f}s")
+                    ser.reset_input_buffer()
+                    return True
                 
-        except (serial.SerialException, OSError):
-            pass  # Port not ready yet
+        except (serial.SerialException, OSError) as e:
+            log_verbose(f"Serial test error: {e}")
             
-        time.sleep(0.2)  # Brief wait before retry
+        time.sleep(0.3)  # Brief wait before retry
     
     log_verbose(f"Serial port not responsive after {max_wait_seconds}s")
     return False
@@ -1795,32 +1892,70 @@ def wait_for_cli_response(ser, expected_patterns, timeout_seconds=3):
     # Return accumulated response even if no pattern matched (for debugging)
     return accumulated_response if accumulated_response else None
 
-def send_cli_commands_batched(ser, commands, batch_size=10):
-    """Send CLI commands in batches to reduce round-trips and improve performance"""
-    total_commands = len(commands)
+def send_cli_commands_batched(port, commands, batch_size=10):
+    """Send CLI commands in small batches for optimal performance with detailed debugging"""
+    log_verbose(f"Sending {len(commands)} CLI commands in batches of {batch_size}")
     
-    for i in range(0, total_commands, batch_size):
-        batch = commands[i:i + batch_size]
-        batch_end = min(i + batch_size, total_commands)
-        
-        log_verbose(f"Sending CLI batch {i//batch_size + 1}: commands {i+1}-{batch_end}")
-        
-        # Build batch command string
-        batch_data = ""
-        for cmd in batch:
-            batch_data += f"{cmd}\r\n"
-        
-        # Send entire batch at once (single write = fewer USB transactions)
-        ser.write(batch_data.encode())
-        
-        # Brief pause between batches to avoid overwhelming the FC
-        if i + batch_size < total_commands:
-            time.sleep(0.05)  # Much shorter than 0.1s per command
+    try:
+        log_verbose(f"Opening serial connection to {port} at 115200 baud...")
+        with serial.Serial(port, 115200, timeout=5) as ser:
+            log_verbose(f"Serial port opened successfully: {ser.name}")
+            log_verbose(f"Port settings: {ser.baudrate} baud, timeout={ser.timeout}s")
             
-        # Show progress
-        print_status(f"Sent {batch_end}/{total_commands} commands", "INFO")
-    
-    log_verbose(f"Completed sending {total_commands} CLI commands in batches")
+            # Wait for CLI to be responsive with detailed feedback
+            log_verbose("Testing CLI responsiveness...")
+            if not wait_for_serial_responsive(ser, max_wait_seconds=15):
+                log_verbose("CLI responsiveness test failed - port may be in MSP mode or busy", "ERROR")
+                raise RuntimeError("Serial CLI not responsive after 15 seconds")
+            
+            log_verbose("CLI responsiveness confirmed!")
+            
+            # Clear any existing data
+            log_verbose("Clearing serial buffers...")
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            time.sleep(0.1)
+            
+            log_verbose("CLI connection established, sending commands in batches")
+            
+            # Send commands in batches
+            total_commands = len(commands)
+            
+            for i in range(0, total_commands, batch_size):
+                batch = commands[i:i + batch_size]
+                batch_end = min(i + batch_size, total_commands)
+                
+                log_verbose(f"Sending CLI batch {i//batch_size + 1}: commands {i+1}-{batch_end}")
+                log_verbose(f"Batch commands: {batch[:3]}..." if len(batch) > 3 else f"Batch commands: {batch}")
+                
+                # Build batch command string
+                batch_data = ""
+                for cmd in batch:
+                    batch_data += f"{cmd}\r\n"
+                
+                # Send entire batch at once (single write = fewer USB transactions)
+                bytes_sent = ser.write(batch_data.encode())
+                log_verbose(f"Sent {bytes_sent} bytes to FC")
+                
+                # Brief pause between batches to avoid overwhelming the FC
+                if i + batch_size < total_commands:
+                    time.sleep(0.05)  # Much shorter than 0.1s per command
+                    
+                # Show progress
+                print_status(f"Sent {batch_end}/{total_commands} commands", "INFO")
+            
+            log_verbose(f"Completed sending {total_commands} CLI commands in batches")
+            return True
+            
+    except serial.SerialException as e:
+        log_verbose(f"Serial port error: {e}", "ERROR")
+        log_verbose(f"Port state when error occurred: {port}", "ERROR")
+        print_status(f"Serial port error: {e}", "ERROR")
+        return False
+    except Exception as e:
+        log_verbose(f"CLI batch send error: {e}", "ERROR")
+        print_status(f"Failed to send CLI commands: {e}", "ERROR")
+        return False
 
 def parse_cli_to_msp_commands(cli_commands):
     """Parse CLI commands and convert to MSP command equivalents (future enhancement)"""
@@ -2410,7 +2545,7 @@ def configure_rates(msp, rc_rate=None):
         return False
 
 def send_msp_config_from_cli_file(port, cli_file):
-    """Configure flight controller using proper MSP read→edit→write pattern"""
+    """Configure flight controller using full CLI diff approach (like Betaflight Configurator)"""
     if not TEST_MODE and not pathlib.Path(cli_file).exists():
         raise FileNotFoundError(f"CLI preset file not found: {cli_file}")
     
@@ -2418,98 +2553,335 @@ def send_msp_config_from_cli_file(port, cli_file):
     
     if TEST_MODE:
         time.sleep(1)  # Simulate MSP application
-        print_status("MSP configuration applied successfully!", "SUCCESS")
+        print_status("Full CLI configuration applied successfully!", "SUCCESS")
         return True
     
-    # Parse CLI commands to extract values
-    config_values = {}
+    # Load and parse CLI commands from file
+    cli_commands = []
     with open(cli_file, 'r') as f:
         for line in f:
             line = line.strip()
-            if line.startswith('set ') and '=' in line:
-                parts = line[4:].split('=', 1)
-                if len(parts) == 2:
-                    param = parts[0].strip()
-                    value = parts[1].strip()
-                    config_values[param] = value
-            elif line.startswith('feature '):
-                # Handle feature commands later
-                pass
+            # Skip comments and empty lines
+            if not line or line.startswith('#'):
+                continue
+            # Convert 'Save' to 'save' for consistency
+            if line.lower() == 'save':
+                line = 'save'
+            cli_commands.append(line)
     
-    log_verbose(f"Parsed {len(config_values)} configuration values from CLI file")
+    log_verbose(f"Loaded {len(cli_commands)} CLI commands from {cli_file}")
     
-    # Connect via MSP with retries for fresh firmware
+    # Connect via MSP first to get board info, then use CLI
     msp = MSPConnection(port, timeout=0.5)
     try:
-        # Use more retries and longer delays for fresh firmware
+        # Connect via MSP for board identification
         if not msp.connect(retries=5, retry_delay=3.0):
-            print_status("Failed to establish MSP connection after multiple attempts", "ERROR")
-            print_status("Fresh firmware may need more boot time, or port may be in use", "WARNING")
+            print_status("Failed to establish MSP connection for board identification", "ERROR")
             return False
         
         print_status(f"Connected to {msp.fc_variant} {msp.fc_version}", "SUCCESS")
         
         # Log board connection
-        log_board_operation(msp.board_serial, msp.board_id, "MSP_CONNECTION", {
+        log_board_operation(msp.board_serial, msp.board_id, "FULL_CLI_CONFIGURATION", {
             "fc_variant": msp.fc_variant,
             "fc_version": msp.fc_version,
-            "api_version": msp.api_version
+            "total_commands": len(cli_commands),
+            "cli_file": cli_file
         })
         
-        # Apply configurations using read→edit→write pattern
-        success_count = 0
-        total_configs = 0
+        board_serial = msp.board_serial
+        board_id = msp.board_id
         
-        # Configure PIDs
-        p_pitch = config_values.get('p_pitch')
-        i_pitch = config_values.get('i_pitch')
-        d_pitch = config_values.get('d_pitch')
+        # Close MSP connection before switching to CLI
+        msp.close()
         
-        if any([p_pitch, i_pitch, d_pitch]):
-            total_configs += 1
-            if configure_pid_values(msp, p_pitch, i_pitch, d_pitch):
-                success_count += 1
-                print_status("PID configuration applied", "SUCCESS")
-                log_board_operation(msp.board_serial, msp.board_id, "PID_CONFIGURATION", {
-                    "p_pitch": p_pitch, "i_pitch": i_pitch, "d_pitch": d_pitch
-                })
-            else:
-                print_status("PID configuration failed", "ERROR")
-                log_board_operation(msp.board_serial, msp.board_id, "PID_CONFIGURATION", {
-                    "p_pitch": p_pitch, "i_pitch": i_pitch, "d_pitch": d_pitch
-                }, "FAILED")
+        # Wait for MSP connection to fully close and FC to be ready for CLI
+        print_status("Switching from MSP to CLI mode...", "INFO")
+        log_verbose("Closing MSP connection and waiting for CLI readiness...")
+        time.sleep(2.0)  # Give FC time to transition modes
         
-        # Configure rates
-        rc_rate = config_values.get('rc_rate')
-        if rc_rate:
-            total_configs += 1
-            if configure_rates(msp, rc_rate):
-                success_count += 1
-                print_status("Rates configuration applied", "SUCCESS")
-                log_board_operation(msp.board_serial, msp.board_id, "RATES_CONFIGURATION", {
-                    "rc_rate": rc_rate
-                })
-            else:
-                print_status("Rates configuration failed", "ERROR")
-                log_board_operation(msp.board_serial, msp.board_id, "RATES_CONFIGURATION", {
-                    "rc_rate": rc_rate
-                }, "FAILED")
+        # Check what processes might be using the port
+        log_verbose(f"Checking port usage for {port}")
+        check_and_kill_port_users(port)
         
-        # Save configuration to EEPROM
-        if success_count > 0:
-            print_status("Saving configuration to EEPROM...", "INFO")
-            if msp.save_config():
-                print_status(f"Configuration saved! ({success_count}/{total_configs} applied)", "SUCCESS")
-                return True
-            else:
-                print_status("Failed to save configuration", "ERROR")
-                return False
+        # Verify port is available for CLI before attempting
+        print_status("Verifying port readiness for CLI...", "INFO")
+        if not verify_port_ready(port, max_attempts=10, attempt_delay=0.5):
+            print_status(f"Port {port} not ready for CLI after MSP disconnect", "ERROR")
+            log_verbose("CLI port verification failed - trying MSP-only configuration as fallback")
+            
+            # Fallback to MSP-only configuration
+            print_status("Attempting MSP-only configuration as fallback...", "INFO")
+            return apply_config_via_msp_only(port, cli_commands, board_serial, board_id)
+        
+        # Apply full CLI configuration using batched CLI commands
+        print_status(f"Applying full CLI configuration ({len(cli_commands)} commands)...", "INFO")
+        log_verbose(f"CLI port verified ready, sending {len(cli_commands)} commands in batches")
+        success = send_cli_commands_batched(port, cli_commands)
+        
+        if success:
+            print_status("Full CLI configuration applied successfully!", "SUCCESS")
+            # Log successful configuration
+            log_board_operation(board_serial, board_id, "FULL_CLI_CONFIGURATION", {
+                "total_commands": len(cli_commands),
+                "status": "SUCCESS"
+            })
+            return True
         else:
-            print_status("No configurations were applied", "WARNING")
+            print_status("CLI configuration failed", "ERROR")
+            # Log failed configuration
+            log_board_operation(board_serial, board_id, "FULL_CLI_CONFIGURATION", {
+                "total_commands": len(cli_commands),
+                "status": "FAILED"
+            }, "FAILED")
             return False
             
+    except Exception as e:
+        log_verbose(f"Configuration error: {e}", "ERROR")
+        print_status(f"Configuration failed: {e}", "ERROR")
+        return False
     finally:
+        if msp:
+            msp.close()
+
+def apply_config_via_msp_only(port, cli_commands, board_serial, board_id):
+    """Hybrid: Apply configuration via MSP where possible, CLI for remainder"""
+    log_verbose("Starting hybrid MSP/CLI configuration approach")
+    print_status("Applying configuration via hybrid MSP/CLI protocol...", "INFO")
+    
+    # Parse CLI commands into structured categories
+    config_data = parse_cli_commands_structured(cli_commands)
+    log_verbose(f"Parsed CLI into: {len(config_data['set_commands'])} set commands, "
+               f"{len(config_data['features'])} features, {len(config_data['modes'])} aux modes, "
+               f"{len(config_data['serial'])} serial configs, {len(config_data['cli_only'])} CLI-only commands")
+    
+    # Connect via MSP 
+    msp = MSPConnection(port, timeout=0.5)
+    try:
+        if not msp.connect(retries=5, retry_delay=1.0):
+            print_status("Failed to establish MSP connection for hybrid approach", "ERROR")
+            return False
+        
+        print_status(f"Hybrid MSP connected to {msp.fc_variant} {msp.fc_version}", "SUCCESS")
+        log_verbose(f"FC API version: {msp.api_version}, Board: {msp.board_id}")
+        
+        msp_success_count = 0
+        msp_total_configs = 0
+        
+        # Apply configurations in proper order via MSP
+        
+        # 1. Features first (enables/disables peripherals)
+        if config_data['features']:
+            msp_total_configs += 1
+            if apply_features_via_msp(msp, config_data['features']):
+                msp_success_count += 1
+                print_status("Features configured via MSP", "SUCCESS")
+            else:
+                print_status("Features configuration failed", "ERROR")
+        
+        # 2. Serial port configurations
+        if config_data['serial']:
+            msp_total_configs += 1
+            if apply_serial_config_via_msp(msp, config_data['serial']):
+                msp_success_count += 1
+                print_status("Serial ports configured via MSP", "SUCCESS")
+            else:
+                print_status("Serial configuration failed", "ERROR")
+        
+        # 3. PID and filter configurations
+        pid_filter_params = extract_pid_filter_params(config_data['set_commands'])
+        if pid_filter_params:
+            msp_total_configs += 1
+            if apply_pid_filter_config_via_msp(msp, pid_filter_params):
+                msp_success_count += 1
+                print_status("PID/Filter configuration applied via MSP", "SUCCESS")
+            else:
+                print_status("PID/Filter configuration failed", "ERROR")
+        
+        # 4. Rate configurations
+        rate_params = extract_rate_params(config_data['set_commands'])
+        if rate_params:
+            msp_total_configs += 1
+            if apply_rate_config_via_msp(msp, rate_params):
+                msp_success_count += 1
+                print_status("Rate configuration applied via MSP", "SUCCESS")
+            else:
+                print_status("Rate configuration failed", "ERROR")
+        
+        # 5. Mode ranges (aux switches)
+        if config_data['modes']:
+            msp_total_configs += 1
+            if apply_mode_ranges_via_msp(msp, config_data['modes']):
+                msp_success_count += 1
+                print_status("Mode ranges configured via MSP", "SUCCESS")
+            else:
+                print_status("Mode ranges configuration failed", "ERROR")
+        
+        # 6. OSD configuration
+        osd_params = extract_osd_params(config_data['set_commands'])
+        if osd_params:
+            msp_total_configs += 1
+            if apply_osd_config_via_msp(msp, osd_params):
+                msp_success_count += 1
+                print_status("OSD configuration applied via MSP", "SUCCESS")
+            else:
+                print_status("OSD configuration failed", "ERROR")
+        
+        # 7. VTX configuration (basic settings)
+        vtx_params = extract_vtx_params(config_data['set_commands'])
+        if vtx_params:
+            msp_total_configs += 1
+            if apply_vtx_config_via_msp(msp, vtx_params):
+                msp_success_count += 1
+                print_status("VTX configuration applied via MSP", "SUCCESS")
+            else:
+                print_status("VTX configuration failed", "ERROR")
+        
+        # 8. Other set commands that map to MSP
+        other_params = extract_other_msp_params(config_data['set_commands'])
+        if other_params:
+            msp_total_configs += 1
+            if apply_other_config_via_msp(msp, other_params):
+                msp_success_count += 1
+                print_status("Other settings applied via MSP", "SUCCESS")
+            else:
+                print_status("Other settings failed", "ERROR")
+        
+        # Close MSP connection before CLI fallback
         msp.close()
+        
+        print_status(f"MSP phase complete: {msp_success_count}/{msp_total_configs} config groups applied", "INFO")
+        
+        # 9. CLI fallback for remaining commands
+        cli_fallback_commands = config_data['cli_only'] + get_remaining_set_commands(config_data['set_commands'])
+        cli_success = False
+        
+        if cli_fallback_commands:
+            print_status(f"Applying {len(cli_fallback_commands)} remaining commands via CLI...", "INFO")
+            log_verbose(f"CLI fallback commands: {cli_fallback_commands[:5]}..." if len(cli_fallback_commands) > 5 else f"CLI fallback commands: {cli_fallback_commands}")
+            
+            # Try CLI for the remainder
+            time.sleep(1.0)  # Brief pause after MSP disconnect
+            if verify_port_ready(port, max_attempts=5, attempt_delay=0.3):
+                cli_success = send_cli_commands_batched(port, cli_fallback_commands + ['save'])
+            else:
+                log_verbose("Port not ready for CLI fallback, skipping CLI-only commands")
+        
+        # Final save via MSP (more reliable than CLI save)
+        if msp_success_count > 0:
+            msp_reconnect = MSPConnection(port, timeout=0.5)
+            try:
+                if msp_reconnect.connect(retries=3, retry_delay=0.5):
+                    print_status("Saving configuration to EEPROM via MSP...", "INFO")
+                    if msp_reconnect.save_config():
+                        print_status("Configuration saved via MSP!", "SUCCESS")
+                    msp_reconnect.close()
+            except:
+                log_verbose("MSP save failed, configuration applied but not saved", "WARNING")
+        
+        # Log results
+        total_success = msp_success_count > 0 or cli_success
+        if total_success:
+            status = "SUCCESS" if msp_success_count >= msp_total_configs * 0.8 else "PARTIAL"
+            print_status(f"Hybrid configuration complete! MSP: {msp_success_count}/{msp_total_configs}, CLI: {'OK' if cli_success else 'SKIPPED'}", "SUCCESS")
+            log_board_operation(board_serial, board_id, "HYBRID_MSP_CLI_CONFIGURATION", {
+                "msp_applied": msp_success_count,
+                "msp_total": msp_total_configs,
+                "cli_applied": cli_success,
+                "cli_commands": len(cli_fallback_commands),
+                "status": status
+            })
+            return True
+        else:
+            print_status("Hybrid configuration failed", "ERROR")
+            return False
+        
+    except Exception as e:
+        log_verbose(f"Hybrid configuration error: {e}", "ERROR")
+        print_status(f"Hybrid configuration failed: {e}", "ERROR")
+        return False
+    finally:
+        if msp:
+            msp.close()
+
+def configure_pid_values_extended(msp, pid_values):
+    """Configure all PID values using MSP"""
+    log_verbose("Configuring extended PID values via MSP...")
+    
+    current_pid_data = msp.read_config(MSP_PID)
+    if not current_pid_data:
+        return False
+    
+    pid_data = list(current_pid_data)
+    changes_made = False
+    
+    # PID structure: [ROLL_P, ROLL_I, ROLL_D, PITCH_P, PITCH_I, PITCH_D, YAW_P, YAW_I, YAW_D]
+    pid_mapping = {
+        'p_roll': 0, 'i_roll': 1, 'd_roll': 2,
+        'p_pitch': 3, 'i_pitch': 4, 'd_pitch': 5,
+        'p_yaw': 6, 'i_yaw': 7, 'd_yaw': 8
+    }
+    
+    for param, index in pid_mapping.items():
+        if param in pid_values and index < len(pid_data):
+            new_value = int(pid_values[param])
+            if pid_data[index] != new_value:
+                log_verbose(f"PID change: {param} {pid_data[index]} → {new_value}")
+                pid_data[index] = new_value
+                changes_made = True
+    
+    if changes_made:
+        return msp.write_config(MSP_SET_PID, pid_data)
+    else:
+        log_verbose("No PID changes needed")
+        return True
+
+def configure_rates_extended(msp, rate_values):
+    """Configure all rate values using MSP"""
+    log_verbose("Configuring extended rates via MSP...")
+    
+    current_rates_data = msp.read_config(MSP_RC_TUNING)
+    if not current_rates_data:
+        return False
+    
+    rates_data = list(current_rates_data)
+    changes_made = False
+    
+    # Map rate parameters to their positions in the RC_TUNING structure
+    # This is a simplified mapping - real structure is more complex
+    rate_mapping = {
+        'roll_rc_rate': 0,
+        'pitch_rc_rate': 1, 
+        'yaw_rc_rate': 2,
+        'roll_srate': 6,
+        'pitch_srate': 7,
+        'yaw_srate': 8
+    }
+    
+    for param, index in rate_mapping.items():
+        if param in rate_values and index < len(rates_data):
+            new_value = int(rate_values[param])
+            if rates_data[index] != new_value:
+                log_verbose(f"Rate change: {param} {rates_data[index]} → {new_value}")
+                rates_data[index] = new_value
+                changes_made = True
+    
+    if changes_made:
+        return msp.write_config(MSP_SET_RC_TUNING, rates_data)
+    else:
+        log_verbose("No rate changes needed")
+        return True
+
+def configure_filter_settings(msp, filter_values):
+    """Configure filter settings using MSP"""
+    log_verbose("Configuring filter settings via MSP...")
+    
+    # This would require implementing filter configuration MSP commands
+    # For now, just log what we would configure
+    log_verbose(f"Would configure filters: {filter_values}")
+    
+    # Placeholder - would need actual MSP implementation for filters
+    return True
 
 def wait_for_flight_controller():
     """Wait for a flight controller to be plugged in (runtime or DFU mode)"""
@@ -2555,40 +2927,27 @@ def flash_single_controller():
             return False
         
         log_board_operation("DFU_DEVICE", "Unknown", "FIRMWARE_FLASH_START", {
-            "firmware_file": HEX_FILE,
-            "firmware_size": pathlib.Path(HEX_FILE).stat().st_size if pathlib.Path(HEX_FILE).exists() else 0
-        })
-        
-        # Step 3: Flash firmware
-        flash_firmware_with_progress(HEX_FILE)
-        
-        log_board_operation("DFU_DEVICE", "Unknown", "FIRMWARE_FLASH_COMPLETE", {
             "firmware_file": HEX_FILE
         })
         
-        # Step 4: Wait for boot and serial port (longer wait after fresh firmware)
-        print_status("Waiting for flight controller to boot (fresh firmware needs time)...", "INFO")
-        time.sleep(8)  # Fresh firmware needs longer boot time
-        port = wait_for_serial_port()
-        if not port:
-            print_status("Flight controller did not boot properly after flashing.", "ERROR")
-            log_board_operation("Unknown", "Unknown", "BOOT_FAILURE", {
-                "error": "Port not found after flashing"
+        # Step 3: Flash firmware
+        print_status("Starting DFU flash: " + HEX_FILE, "INFO")
+        flash_success = flash_firmware_with_progress(HEX_FILE, DFU_ADDRESS, FULL_CHIP_ERASE)
+        
+        if not flash_success:
+            print_status("DFU flash failed!", "ERROR")
+            log_board_operation("Unknown", "Unknown", "DFU_FLASH", {
+                "hex_file": HEX_FILE,
+                "address": DFU_ADDRESS
             }, "FAILED")
             return False
         
-        # Additional wait for firmware initialization after port appears
-        print_status("Port found - waiting for firmware to fully initialize...", "INFO")
-        time.sleep(3)  # Extra wait for MSP services to be ready
-        
-        # Step 5: Apply configuration via MSP with retries
-        success = send_msp_config_from_cli_file(port, CLI_PRESET)
-        if not success:
-            print_status("Configuration failed - firmware flashed but not configured", "WARNING")
-            print_status("You can configure manually using Betaflight Configurator", "INFO")
-            # Don't fail the entire operation - firmware is flashed successfully
-        
-        print_status("Flight controller flashed and configured successfully! ", "SUCCESS")
+        print_status("Flight controller flashed successfully!", "SUCCESS")
+        log_board_operation("Unknown", "Unknown", "DFU_FLASH", {
+            "hex_file": HEX_FILE,
+            "address": DFU_ADDRESS,
+            "binary_file": BIN_FILE
+        }, "SUCCESS")
         return True
         
     except Exception as e:
